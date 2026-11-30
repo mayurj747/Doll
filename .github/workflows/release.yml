@@ -14,6 +14,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Use HTTPS for Swift package dependencies
+        run: git config --global url."https://github.com/".insteadOf "git@github.com:"
+
       - name: Build (ad-hoc signed)
         run: |
           xcodebuild -project Doll.xcodeproj -scheme Doll -configuration Release \
