@@ -16,6 +16,7 @@ class StatusBarController {
                               styleMask: [.nonactivatingPanel],
                               backing: .buffered, defer: false)
     private var lastTimeShowingGiantBadge = Date()
+    private var notificationPanel: NSPanel?
 
     public var statusItem: NSStatusItem!
     public var monitoredApp: MonitoredApp? {
@@ -60,6 +61,7 @@ class StatusBarController {
 
     @objc func onIconClicked(sender: AnyObject) {
         hideGiantBadge()
+        hideNotificationPanel()
 
         let noAppSelected = statusItem.button?.image == defaultIcon
         let isOptionKeyHolding = NSEvent.modifierFlags.contains(.option)
@@ -127,21 +129,6 @@ class StatusBarController {
 
             self?.repositionGiantBadge()
         }
-    }
-
-    func showPopover(popover: NSPopover? = nil) {
-        if let statusBarButton = statusItem.button {
-            popover?.show(relativeTo: statusBarButton.bounds, of: statusBarButton, preferredEdge: .maxY)
-            if let contentWindow = popover?.contentViewController?.view.window {
-                // A little hack to prevent popover shitup with menubar
-                // https://stackoverflow.com/a/35047661
-                contentWindow.parent?.removeChildWindow(contentWindow)
-            }
-        }
-    }
-
-    func hidePopover(popover: NSPopover? = nil) {
-        popover?.performClose(nil)
     }
 
     func hideStatusBar() {
@@ -281,14 +268,38 @@ class StatusBarController {
     }
 
     func tryShowTheNewNotificationPopover(newText: String) {
-        if Utils.currentActiveWindowIsFullScreen {
+        guard Utils.currentActiveWindowIsFullScreen else { return }
 
-            let notificationPopover = createNotificationPopover(newText: newText)
-            showPopover(popover: notificationPopover)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                self?.hidePopover(popover: notificationPopover)
-            }
+        // Use a non-activating panel instead of NSPopover: showing an NSPopover makes it the key
+        // window and activates Doll, which steals keyboard focus from the user's active input control.
+        hideNotificationPanel()
+
+        let panel = createNotificationPanel(newText: newText)
+        notificationPanel = panel
+        repositionNotificationPanel()
+        panel.orderFrontRegardless()
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self, weak panel] in
+            // Only hide if it's still the same panel (a newer alert may have replaced it)
+            guard let self = self, let panel = panel, self.notificationPanel === panel else { return }
+            self.hideNotificationPanel()
         }
+    }
+
+    func hideNotificationPanel() {
+        notificationPanel?.orderOut(nil)
+        notificationPanel = nil
+    }
+
+    private func repositionNotificationPanel() {
+        guard let panel = notificationPanel,
+              let iconFrame = statusItem.button?.window?.frame else {
+            return
+        }
+
+        let gap: CGFloat = 4
+        panel.setFrameOrigin(NSPoint(x: iconFrame.midX - panel.frame.width / 2,
+                                     y: iconFrame.minY - panel.frame.height - gap))
     }
 
     func destroy() {
@@ -300,26 +311,53 @@ class StatusBarController {
         }
     }
 
-    private func createNotificationPopover(newText: String) -> NSPopover {
-        let notificationPopover = NSPopover()
+    private func createNotificationPanel(newText: String) -> NSPanel {
         let textWidth = newText
                 .width(withConstrainedHeight: defaultIconSize, font: .systemFont(ofSize: 14))
         let horizonPadding: CGFloat = 32
         let verticalPadding: CGFloat = 16
-        notificationPopover.contentSize = NSSize(width: defaultIconSize + textWidth + horizonPadding, height: defaultIconSize + verticalPadding)
-        notificationPopover.behavior = .transient
-        notificationPopover.setValue(true, forKeyPath: "shouldHideAnchor")
+        let size = NSSize(width: defaultIconSize + textWidth + horizonPadding, height: defaultIconSize + verticalPadding)
+
+        let panel = NonActivatingPanel(contentRect: NSRect(origin: .zero, size: size),
+                                       styleMask: [.borderless, .nonactivatingPanel],
+                                       backing: .buffered, defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.level = .popUpMenu
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
 
         let targetApp = monitoredApp
-        let view = NotificationView(icon: monitoredAppIcon ?? defaultIcon, badgeText: newText) {
+        let view = NotificationView(icon: monitoredAppIcon ?? defaultIcon, badgeText: newText) { [weak self] in
+            self?.hideNotificationPanel()
             if let monitoredAppName = targetApp?.appName {
                 MonitorService.openMonitoredApp(appName: monitoredAppName)
             }
         }
-        notificationPopover.contentViewController = NSHostingController(rootView: view)
 
-        return notificationPopover
+        let background = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
+        background.material = .popover
+        background.state = .active
+        background.wantsLayer = true
+        background.layer?.cornerRadius = 8
+        background.layer?.masksToBounds = true
+
+        let hostingView = NSHostingView(rootView: view)
+        hostingView.frame = background.bounds
+        hostingView.autoresizingMask = [.width, .height]
+        background.addSubview(hostingView)
+        panel.contentView = background
+
+        return panel
     }
+}
+
+/// A panel that never becomes key or main, so showing it doesn't take focus from the user's active app.
+private class NonActivatingPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
 }
 
 extension String {
